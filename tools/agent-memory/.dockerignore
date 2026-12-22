@@ -1,0 +1,6 @@
+# Keep the build context small and the image free of local state.
+node_modules
+dist
+.git
+.env
+*.log

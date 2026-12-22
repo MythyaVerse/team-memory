@@ -1,0 +1,13 @@
+{
+  // bun check refuses tsconfig.json (its CommonJS module and Node resolution are not its modes), so the
+  // type check reads this copy, which differs only in module, resolution and noEmit and uses the same
+  // sources and strictness. The emitting build (npm run build, the build job in CI) still uses tsconfig.json,
+  // so a problem that only the CommonJS/Node settings show is caught there.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "noEmit": true,
+    "types": ["node"]
+  }
+}

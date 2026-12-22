@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "agent-memory",
+  "description": "Project-scoped memory for Claude Code.",
+  "owner": {
+    "name": "agent-memory-plugin"
+  },
+  "plugins": [
+    {
+      "name": "agent-memory-plugin",
+      "version": "1.2.0",
+      "description": "Use project-scoped memory, bounded context packets, setup tools, and safe update checks.",
+      "category": "productivity",
+      "source": "./"
+    }
+  ]
+}

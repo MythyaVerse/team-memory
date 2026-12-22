@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "node",
+      "args": [
+        "./integrations/mcp/memory-server.mjs"
+      ]
+    }
+  }
+}

@@ -1,0 +1,20 @@
+[
+  {
+    "id": "release-branch",
+    "project": "acme/website",
+    "query": "which branch do we release the website from",
+    "expect": [
+      "00000000-0000-4000-8000-000000000001"
+    ],
+    "why": "Example: replace the project, the question and the id with a memory of your own."
+  },
+  {
+    "id": "database-choice",
+    "project": "acme/website",
+    "query": "why did we choose Postgres for the orders service",
+    "expect": [
+      "00000000-0000-4000-8000-000000000002"
+    ],
+    "why": "Example: a decision and its reason should come back first."
+  }
+]

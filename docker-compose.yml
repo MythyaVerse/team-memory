@@ -1,0 +1,241 @@
+# Self-hosted agent memory: one command, no AWS account.
+#
+#   docker compose up -d
+#   docker compose run --rm first-key
+#
+# What happens, in order:
+#   1. secrets  writes the database password, the Redis password, the root key
+#               and an empty credential file into the memory_secrets volume,
+#               once. A second start writes nothing and keeps every key.
+#   2. postgres and redis start, reading their passwords from that volume.
+#   3. api      starts with the root key and MEMORY_RUNTIME_SECRET_ID pointing
+#               at the credential file, so create, rotate and delete work with
+#               no Secrets Manager.
+#   4. first-key (run by hand, never by `up`) waits for the API to be healthy,
+#               mints one user key through POST /v1/admin/users and prints it,
+#               once. That key has full administrator access. A second run
+#               prints one plain line instead.
+#
+# The key is printed by that command and nowhere else, so it reaches your
+# terminal and not a container log that outlives it.
+#
+# The generated files are owner-only (0600) and owned by the user the api and
+# secrets containers run as (node, uid 1000). postgres and redis each see only
+# their own password file, read it as root at start and then drop to their own
+# user, so nothing here needs a world-readable secret. Nothing generated is ever written to this file or to .env.
+#
+# Your own settings go in .env (copy .env.example). Every value
+# below has a default, so an empty folder works. The api service reads .env
+# through env_file, so a setting documented there is never dropped by a fixed
+# list here.
+#
+# Needs Docker Engine 26 and Docker Compose 2.26 or newer (one file of a volume
+# is mounted on its own, through `subpath`).
+
+name: agent-memory
+
+services:
+  secrets:
+    image: agent-memory-api:local
+    build:
+      context: ./tools/agent-memory
+    # The same user the api runs as, so the files it writes are the files the
+    # api can read and rewrite, and nobody else can.
+    user: "1000:1000"
+    restart: "no"
+    environment:
+      MEMORY_SECRETS_DIR: /data
+    volumes:
+      - memory_secrets:/data
+    command: ["node", "dist/first-run.js"]
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agent_memory}
+      POSTGRES_USER: ${POSTGRES_USER:-agent_memory}
+      # Read by the entrypoint as root, before it drops to the postgres user.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - type: volume
+        source: memory_secrets
+        target: /run/secrets/postgres-password
+        read_only: true
+        volume:
+          subpath: postgres-password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    # The password is read from the file inside the container, so it is in
+    # neither this file nor the host environment. The shell runs as root, which
+    # is what lets it read an owner-only file; the image's own entrypoint then
+    # starts redis-server as the redis user.
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        password="$$(cat /run/secrets/redis-password)"
+        [ -n "$$password" ] || { echo "the redis-password file is empty" >&2; exit 1; }
+        exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$$password"
+    volumes:
+      - redis_data:/data
+      - type: volume
+        source: memory_secrets
+        target: /run/secrets/redis-password
+        read_only: true
+        volume:
+          subpath: redis-password
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis-password)\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    image: agent-memory-api:local
+    build:
+      context: ./tools/agent-memory
+    restart: unless-stopped
+    # node, uid 1000: the owner of the secrets volume, so the credential file is
+    # readable and rewritable and no other user can read it.
+    user: "1000:1000"
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Everything documented in .env.example reaches the container, so a setting
+    # added there is never silently dropped by a fixed list here. The file is
+    # optional: an empty folder works.
+    # Lets the server reach a model on this machine (Ollama and the like) on Linux too.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: 8080
+      # The root key is break-glass: it mints the first user key and is not what
+      # anyone pastes into an agent. It is read from the volume at start, never
+      # from this file.
+      MEMORY_RUNTIME_SECRET_ID: file:/data/credentials.json
+      MEMORY_CREDENTIAL_TTL_MS: ${MEMORY_CREDENTIAL_TTL_MS:-60000}
+      # User keys live in that file. MEMORY_USER_API_KEYS_JSON is not a setting of
+      # this stack, and the API refuses to start when .env sets it.
+      MEMORY_PROJECT_API_KEYS_JSON: ${MEMORY_PROJECT_API_KEYS_JSON:-}
+      MEMORY_COMPANY_READ_ROLES: ${MEMORY_COMPANY_READ_ROLES:-}
+      MEMORY_COMPANY_WRITE_ROLES: ${MEMORY_COMPANY_WRITE_ROLES:-}
+      MEMORY_SCOPE_IMPORTANCE_FLOORS: ${MEMORY_SCOPE_IMPORTANCE_FLOORS:-}
+      MEMORY_SCOPE_RANK_BOOST: ${MEMORY_SCOPE_RANK_BOOST:-}
+      MEMORY_LEGACY_PROJECT_ID: ${MEMORY_LEGACY_PROJECT_ID:-}
+      MEMORY_PROJECT_BACKFILL_ID: ${MEMORY_PROJECT_BACKFILL_ID:-}
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-agent_memory}
+      POSTGRES_USER: ${POSTGRES_USER:-agent_memory}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      MEMORY_EMBEDDING_DIM: ${MEMORY_EMBEDDING_DIM:-1024}
+      MEMORY_EMBEDDING_MODEL: ${MEMORY_EMBEDDING_MODEL:-}
+      MEMORY_OPENAI_BASE_URL: ${MEMORY_OPENAI_BASE_URL:-}
+      MEMORY_OPENAI_API_KEY: ${MEMORY_OPENAI_API_KEY:-}
+      MEMORY_OPENAI_EMBEDDING_MODEL: ${MEMORY_OPENAI_EMBEDDING_MODEL:-}
+      MEMORY_OPENAI_CHAT_MODEL: ${MEMORY_OPENAI_CHAT_MODEL:-}
+      MEMORY_RERANK: ${MEMORY_RERANK:-off}
+      MEMORY_CONSOLIDATION_ENABLED: ${MEMORY_CONSOLIDATION_ENABLED:-true}
+      MEMORY_CONSOLIDATION_INTERVAL_MS: ${MEMORY_CONSOLIDATION_INTERVAL_MS:-60000}
+      MEMORY_CONSOLIDATION_BATCH: ${MEMORY_CONSOLIDATION_BATCH:-5}
+      MEMORY_CONSOLIDATION_EXPIRY_SWEEP: ${MEMORY_CONSOLIDATION_EXPIRY_SWEEP:-true}
+      MEMORY_DEDUPE_SIMILARITY: ${MEMORY_DEDUPE_SIMILARITY:-0.95}
+      MEMORY_DEDUPE_MAX_ITEMS: ${MEMORY_DEDUPE_MAX_ITEMS:-2000}
+      MEMORY_DEDUPE_MAX_PAIRS: ${MEMORY_DEDUPE_MAX_PAIRS:-500}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - memory_secrets:/data
+    ports:
+      - "${MEMORY_API_BIND:-127.0.0.1}:${MEMORY_API_PORT:-8080}:8080"
+    # The root key, the database password and the Redis password reach the
+    # process through its environment, which is how the service reads them. They
+    # are read from the volume here so they are in no file a person edits.
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        unset MEMORY_ALLOW_UNAUTHENTICATED
+        # Assigned first and exported after: `export NAME="$$(cat file)"` would hide a failed read.
+        MEMORY_API_KEY="$$(cat /data/root-key)"
+        POSTGRES_PASSWORD="$$(cat /data/postgres-password)"
+        REDIS_PASSWORD="$$(cat /data/redis-password)"
+        [ -n "$$MEMORY_API_KEY" ] || { echo "the root-key file is empty" >&2; exit 1; }
+        [ -n "$$POSTGRES_PASSWORD" ] || { echo "the postgres-password file is empty" >&2; exit 1; }
+        [ -n "$$REDIS_PASSWORD" ] || { echo "the redis-password file is empty" >&2; exit 1; }
+        export MEMORY_API_KEY POSTGRES_PASSWORD REDIS_PASSWORD
+        exec node dist/index.js
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # The first key, and the only place a key is ever printed.
+  #
+  # It is NOT started by `docker compose up`: it runs when you name it, and its
+  # output is not logged, so the key reaches your terminal and no log.
+  #
+  # Every key it mints has FULL ADMINISTRATOR ACCESS: it reads and writes every
+  # memory and creates and deletes other users' keys. For someone who should see
+  # less, use POST /v1/admin/users with an administrator's key.
+  #
+  #   docker compose up -d
+  #   docker compose run --rm first-key            # prints the key once
+  #   docker compose run --rm first-key alice      # an administrator key for another user
+  #
+  # A second run prints one plain line and no key, because the user is already
+  # there. To issue a new key for an existing user, rotate it through
+  # POST /v1/admin/users/<userId>/rotate with the root key.
+  first-key:
+    image: agent-memory-api:local
+    build:
+      context: ./tools/agent-memory
+    profiles: ["first-key"]
+    user: "1000:1000"
+    restart: "no"
+    # Docker keeps no copy of what this container prints.
+    logging:
+      driver: none
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      MEMORY_BASE_URL: http://api:8080
+      MEMORY_SECRETS_DIR: /data
+      MEMORY_TENANT_ID: ${MEMORY_TENANT_ID:-default}
+    volumes:
+      - memory_secrets:/data:ro
+    # The entrypoint and not the command, so a user id after the service name is
+    # passed to it as an argument.
+    entrypoint: ["node", "dist/first-key.js"]
+
+volumes:
+  postgres_data:
+  redis_data:
+  memory_secrets:

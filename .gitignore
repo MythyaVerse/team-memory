@@ -1,0 +1,7 @@
+# Your settings, which may hold model keys.
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+*.log

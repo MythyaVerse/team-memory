@@ -1,0 +1,33 @@
+{
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "agent-memory-plugin",
+  "description": "Project-scoped memory for coding agents: MCP server, lifecycle hooks, and setup tooling.",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MythyaVerse/team-memory.git"
+  },
+  "bin": {
+    "agent-memory-init": "scripts/memory/init-project.mjs",
+    "agent-memory-doctor": "scripts/memory/memory-doctor.mjs",
+    "agent-memory-mcp": "integrations/mcp/memory-server.mjs",
+    "agent-memory-hook": "integrations/hook-cli.mjs",
+    "agent-memory-install": "scripts/memory/install-host.mjs"
+  },
+  "scripts": {
+    "init": "node scripts/memory/init-project.mjs",
+    "doctor": "node scripts/memory/memory-doctor.mjs"
+  },
+  "files": [
+    "integrations",
+    "scripts/memory",
+    "scripts/verify-system.mjs",
+    ".claude-plugin",
+    ".codex-plugin"
+  ]
+}

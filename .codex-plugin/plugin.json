@@ -1,0 +1,31 @@
+{
+  "version": "1.2.0",
+  "name": "agent-memory-plugin",
+  "description": "Project-scoped memory for coding agents, with bounded context packets and setup tools.",
+  "license": "SEE LICENSE IN LICENSE",
+  "homepage": "https://github.com/MythyaVerse/team-memory",
+  "repository": "https://github.com/MythyaVerse/team-memory",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "Agent Memory",
+    "shortDescription": "Use project-scoped memory from Codex.",
+    "longDescription": "Adds the Agent Memory MCP server: recall, search, bounded context packets, memory writes, project setup and update checks. Secrets stay in your own memory.env file; a repository commits only its non-secret identity.",
+    "category": "Productivity",
+    "capabilities": [
+      "MCP",
+      "Memory",
+      "Project Setup"
+    ],
+    "defaultPrompt": [
+      "Initialize memory for this project with no hooks.",
+      "Build a memory context packet for this task.",
+      "Check memory plugin updates everywhere."
+    ]
+  },
+  "keywords": [
+    "agent-memory",
+    "mcp",
+    "project-memory",
+    "context-packets"
+  ]
+}
