@@ -59,13 +59,15 @@ process.env.AGENT_MEMORY_HOOK_REPO_ROOT =
 if (host) process.env.AGENT_MEMORY_HOOK_HOST = host;
 process.env.AGENT_MEMORY_PLUGIN_ROOT = process.env.AGENT_MEMORY_PLUGIN_ROOT || PLUGIN_ROOT;
 
-const { claimHookEvent, memoryProjectInitialized, memoryProjectPresent, readStdin } =
+const { claimHookEvent, ignoredIdentityNotice, memoryProjectInitialized, memoryProjectPresent, readStdin } =
   await import("./claude/hooks/lib.mjs");
 const skip = () => {
   if (["stop", "pre-compact", "post-compact"].includes(event)) process.stdout.write("{}");
 };
 if (!memoryProjectPresent() || (!memoryProjectInitialized() && event !== "session-start")) {
   skip();
+  const notice = event === "session-start" ? ignoredIdentityNotice() : "";
+  if (notice) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: notice } }));
 } else if (!claimHookEvent(event, await readStdin())) {
   skip();
 } else {

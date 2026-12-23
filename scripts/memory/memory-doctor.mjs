@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import {
   commandOnPath,
   currentRepoBinding,
   defaultRegistryPath,
+  describeIgnoredIdentity,
   inspectMemorySetup,
   parseEnvFile,
   pathIsInside,
@@ -17,7 +18,18 @@ import {
   userMemoryEnvPaths
 } from "./client-context.mjs";
 import { compareVersions } from "./version-compare.mjs";
-import { CODEX_HOOK_EVENT_NAMES, HOOK_EVENT_NAMES, readHookSettings, userHookPaths } from "./hook-wiring.mjs";
+import {
+  CODEX_HOOK_EVENT_NAMES,
+  HOOK_EVENT_NAMES,
+  isOurServer,
+  jsonServerArgv,
+  nodeServerArg,
+  openCodeServerArgv,
+  openCodeServerMap,
+  readCodexMemory,
+  readHookSettings,
+  userHookPaths
+} from "./hook-wiring.mjs";
 import { findOpencodeConfig, parseJsonc } from "./opencode-config.mjs";
 import { MEMORY_FAILURE, classifyMemoryFailure, httpError } from "./memory-errors.mjs";
 import { memoryFetch } from "./memory-fetch.mjs";
@@ -37,6 +49,18 @@ const FAIL = "fail";
 const checks = [];
 function record(status, name, detail, fix = "") {
   checks.push({ status, name, detail, fix });
+}
+
+function legacyQueueFileCount(root) {
+  try {
+    const metadata = join(root, ".agent-memory");
+    if (!lstatSync(metadata).isDirectory()) return 0;
+    const pending = join(metadata, "pending");
+    if (!lstatSync(pending).isDirectory()) return 0;
+    return readdirSync(pending, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith(".json")).length;
+  } catch {
+    return 0;
+  }
 }
 
 function describeSecret(value) {
@@ -111,14 +135,90 @@ function pruneUserRegistry() {
 async function repair() {
   const { spawnSync } = await import("node:child_process");
   const script = join(dirname(fileURLToPath(import.meta.url)), "init-project.mjs");
-  console.log("repairing install hygiene (identity problems are never auto-repaired)...");
-  const result = spawnSync(process.execPath, [script, "--repo", repoRoot], { encoding: "utf8" });
-  const interesting = /applied|no-op|changed|Nothing to do|Cannot identify/;
+  console.log("repairing memory wiring and repository bindings...");
+  const result = spawnSync(process.execPath, [script, "--repo", repoRoot, "--refresh"], { encoding: "utf8" });
+  const interesting = /applied|no-op|changed|Nothing to do|Cannot identify|Not refreshed/;
   for (const line of String(result.stdout || "").split(/\r?\n/)) {
     if (interesting.test(line)) console.log(`  ${line.trim()}`);
   }
   if (result.status !== 0 && String(result.stderr || "").trim()) console.error(String(result.stderr).trim());
   console.log("");
+}
+
+function registrationProblem(argv) {
+  const [program] = argv;
+  const script = nodeServerArg(argv);
+  if (isAbsolute(program) && !existsSync(program)) return `names a program that no longer exists: ${program}`;
+  if (script && isAbsolute(script) && !existsSync(script)) return `names a server file that no longer exists: ${script}`;
+  const byName = !isAbsolute(program) || !script || !isAbsolute(script);
+  return process.platform === "win32" && byName
+    ? "starts the server by name, so a program of that name in the opened folder would run instead"
+    : "";
+}
+
+function checkUserRegistrations() {
+  const home = homedir();
+  const claudeDirs = [home, process.env.CLAUDE_CONFIG_DIR].filter(Boolean);
+  const hosts = [
+    ...[...new Set(claudeDirs.map((dir) => join(dir, ".claude.json")))].map((path) => ({
+      host: "claude", path, argv: (text) => jsonServerArgv(parseJsonc(text)?.mcpServers?.memory)
+    })),
+    { host: "cursor", path: join(home, ".cursor", "mcp.json"), argv: (text) => jsonServerArgv(parseJsonc(text)?.mcpServers?.memory) },
+    {
+      host: "opencode",
+      path: findOpencodeConfig({ home })?.path,
+      argv: (text) => openCodeServerArgv(openCodeServerMap(parseJsonc(text)?.mcp).memory)
+    },
+    { host: "codex", path: join(process.env.CODEX_HOME || join(home, ".codex"), "config.toml"), argv: (text) => readCodexMemory(text).argv }
+  ];
+
+  for (const { host, path, argv: read } of hosts) {
+    if (!path || !existsSync(path)) continue;
+    let argv = [];
+    try {
+      argv = read(readFileSync(path, "utf8"));
+    } catch (error) {
+      record(WARN, `${host} server registration`, `${path} cannot be read (${error?.code ?? "error"})`);
+      continue;
+    }
+    if (!argv.length || !isOurServer(argv)) continue;
+    const problem = registrationProblem(argv);
+    record(problem ? WARN : OK, `${host} server registration`, `${path}: ${problem || "registered"}`,
+      problem ? "run agent-memory-install" : "");
+  }
+}
+
+function checkCodexHookOverride() {
+  if (process.platform !== "win32") return;
+  const path = userHookPaths().codex;
+  let ours;
+  try {
+    ours = Object.values(readHookSettings(path).hooks ?? {})
+      .flatMap((groups) => (Array.isArray(groups) ? groups : []))
+      .flatMap((group) => group?.hooks ?? [])
+      .filter((hook) => /^agent-memory-hook\s/.test(String(hook?.command ?? "")));
+  } catch {
+    return;
+  }
+  if (!ours.length) return;
+
+  let problem = "";
+  for (const hook of ours) {
+    const line = hook.commandWindows ?? hook.command_windows;
+    if (!line) {
+      problem = "a hook starts by name, so a program of that name in the opened folder would run instead";
+      break;
+    }
+    const gone = [...String(line).matchAll(/'((?:[^']|'')*)'/g)]
+      .map((match) => match[1].replaceAll("''", "'"))
+      .find((file) => isAbsolute(file) && !existsSync(file));
+    if (gone) {
+      problem = `a hook names a file that no longer exists: ${gone}`;
+      break;
+    }
+  }
+  record(problem ? WARN : OK, "codex hook commands (user level)", `${path}: ${problem || "start by absolute path"}`,
+    problem ? "run agent-memory-install" : "");
 }
 
 async function main() {
@@ -206,7 +306,9 @@ async function main() {
         ? `AGENT_MEMORY_REPO_ROOT was set to ${context.repoRootInvalidOverride} and ignored: it is not a project directory`
         : "");
   }
-  if (context.projectIdentityPath && !context.projectIdentityDerived) {
+  if (context.folderProject) {
+    record(OK, "identity", `${context.projectId} (this folder's own id: no git remote and no identity file that names one)`);
+  } else if (context.projectIdentityPath && !context.projectIdentityDerived) {
     record(OK, "identity", `${context.projectId} (pinned in ${context.projectIdentityPath})`);
   } else if (context.projectId && context.projectIdentityPath) {
     record(OK, "identity",
@@ -217,6 +319,11 @@ async function main() {
   } else {
     record(FAIL, "identity", "no git remote and no committed identity, so this workspace cannot be named",
       "add a git remote, or run: agent-memory-init --project owner/name");
+  }
+
+  for (const entry of context.ignoredIdentity) {
+    record(WARN, "ignored identity", describeIgnoredIdentity(entry),
+      "if you trust this folder, run agent-memory-init in it");
   }
 
   record(OK, "resolved scope",
@@ -340,6 +447,7 @@ async function main() {
           ? `ready for ${typeof person.displayName === "string" && person.displayName.trim() || person.userId}`
           : "unavailable (this key names no person)");
       } else {
+        await res.body?.cancel().catch(() => {});
         record(WARN, "personal memory", res.status === 403
           ? "unavailable (this key names no person)"
           : `not checked (HTTP ${res.status})`);
@@ -356,12 +464,10 @@ async function main() {
   } else {
     const started = Date.now();
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
       const res = await memoryFetch(`${context.baseUrl}/health`, {
         headers: { "X-Memory-Client-Version": pluginVersion() },
-        signal: controller.signal
-      }).finally(() => clearTimeout(timer));
+        signal: AbortSignal.timeout(8000)
+      });
       const ms = Date.now() - started;
       record(res.ok ? OK : FAIL, "api reachability", `GET /health -> ${res.status} in ${ms}ms`,
         res.ok ? "" : "the API is up but unhealthy; check the service logs");
@@ -370,7 +476,7 @@ async function main() {
       let theirs = res.headers.get("x-memory-server-version") || "";
       let minimum = "";
       try {
-        const body = await res.clone().json();
+        const body = await res.json();
         theirs = body.version || theirs;
         minimum = body.minClientVersion || "";
       } catch {
@@ -396,12 +502,10 @@ async function main() {
         const url = new URL(`${context.baseUrl}/v1/stats`);
         url.searchParams.set("tenantId", context.tenantId);
         if (context.projectId) url.searchParams.set("projectId", context.projectId);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
         const res = await memoryFetch(url, {
           headers: { "X-Memory-Api-Key": context.apiKey },
-          signal: controller.signal
-        }).finally(() => clearTimeout(timer));
+          signal: AbortSignal.timeout(8000)
+        });
         if (res.ok) {
           const stats = await res.json().catch(() => ({}));
           record(OK, "credential accepted", `GET /v1/stats -> 200; ${stats.active_memories ?? "?"} active memories visible in this scope`);
@@ -411,8 +515,8 @@ async function main() {
             record(OK, "credential accepted", `GET /v1/stats -> ${res.status}; the key was recognised`);
             record(FAIL, "machine approval", `${failure.hint} (status: ${failure.machineStatus})`,
               failure.machineStatus === "denied"
-                ? "ask an owner to review this machine; until then memory reads and writes are refused (writes are kept in .agent-memory/pending/)"
-                : "ask an owner to approve this machine; writes made meanwhile are kept in .agent-memory/pending/ and replay after approval");
+                ? "ask an owner to review this machine; until then memory reads and writes are refused (writes are kept in your agent-memory home)"
+                : "ask an owner to approve this machine; writes made meanwhile are kept in your agent-memory home and replay after approval");
           } else {
             record(FAIL, "credential accepted", `GET /v1/stats -> ${res.status}`, failure.hint);
           }
@@ -424,12 +528,17 @@ async function main() {
     }
   }
 
-  const pending = pendingWriteStatus(repoRoot);
+  const queueRoot = context.repoRoot || repoRoot;
+  const pending = pendingWriteStatus(queueRoot);
   record(pending.count > 0 ? WARN : OK, "pending write queue",
     pending.count > 0
-      ? `${pending.count} write(s) waiting in .agent-memory/pending/ (oldest ${pending.oldestQueuedAt})`
+      ? `${pending.count} write(s) waiting in your agent-memory home (oldest ${pending.oldestQueuedAt})`
       : "empty",
     pending.count > 0 ? "they replay automatically on the next successful write once the cause is fixed" : "");
+  const legacyCount = legacyQueueFileCount(queueRoot);
+  if (legacyCount > 0) {
+    record(WARN, "repository queue files", `${legacyCount} file(s) in .agent-memory/pending were not sent`);
+  }
 
   const HOOK_HOSTS = [
     { label: "claude hooks", path: join(repoRoot, ".claude", "settings.json"), host: "Claude Code" },
@@ -511,6 +620,9 @@ async function main() {
         globalWired ? "" : "run agent-memory-install to register it for every repo");
     }
   }
+
+  checkUserRegistrations();
+  checkCodexHookOverride();
 
   const isPluginSource = existsSync(join(repoRoot, "integrations", "mcp", "memory-server.mjs"));
   const shimDirs = isPluginSource
@@ -627,16 +739,13 @@ function output(result) {
 
 if (process.argv.includes("--version") || process.argv.includes("-v")) {
   console.log(pluginVersion());
-  process.exit(0);
-}
-
-if (pruneRegistry) {
-  process.exit(pruneUserRegistry());
-}
-
-main()
-  .then((result) => process.exit(output(result)))
-  .catch((error) => {
+} else if (pruneRegistry) {
+  process.exitCode = pruneUserRegistry();
+} else {
+  try {
+    process.exitCode = output(await main());
+  } catch (error) {
     console.error(`memory doctor failed to run: ${error?.stack || error}`);
-    process.exit(2);
-  });
+    process.exitCode = 2;
+  }
+}

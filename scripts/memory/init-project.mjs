@@ -1,26 +1,43 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   commandOnPath,
+  companySettingsFingerprint,
+  committedIdTrusted,
   currentRepoBinding,
   deriveProjectIdentity,
+  folderIdentity,
   gitRemoteUrl,
+  IDENTITY_FILES,
+  identityAdoptionNotice,
+  identitySettings,
   inspectMemorySetup,
   MAX_TAGS,
   memoryHeadersForRequest,
   normalizeTags,
   pathIsInside,
+  readIdentitySnapshot,
+  resolveCompanyMemoryAccess,
   resolveMemoryContext,
   samePath,
+  shownValue,
   TAG_PATTERN
 } from "./client-context.mjs";
-import { planClaudeHookFile, planCodexHookFile } from "./hook-wiring.mjs";
+import {
+  foreignMemoryNote,
+  isOurServer,
+  jsonServerArgv,
+  openCodeServerArgv,
+  openCodeServerMap,
+  planClaudeHookFile,
+  planCodexHookFile
+} from "./hook-wiring.mjs";
 import { withInstructionBlock } from "./instruction-block.mjs";
 import { memoryFetch } from "./memory-fetch.mjs";
-import { isPlainJson, parseJsonc } from "./opencode-config.mjs";
+import { isPlainJson, parseJsonc, stripComments, stripTrailingCommas } from "./opencode-config.mjs";
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -28,13 +45,15 @@ const MCP_ENTRYPOINT = "integrations/mcp/memory-server.mjs";
 function parseArgs(argv) {
   const args = {
     repo: process.cwd(), hooks: "all", check: false, writeIdentity: false,
-    client: "", tenant: "", project: "", listClients: false, workspace: "", tags: [], untags: []
+    client: "", tenant: "", project: "", listClients: false, workspace: "", tags: [], untags: [], refresh: false
   };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = argv[i + 1];
     if (flag === "--check") args.check = true;
     else if (flag === "--write-identity") args.writeIdentity = true;
+    else if (flag === "--refresh") args.refresh = true;
+    else if (flag === "--from-mcp") args.fromMcp = true;
     else if (flag === "--repo") (args.repo = resolve(value), (i += 1));
     else if (flag === "--hooks") (args.hooks = value, (i += 1));
     else if (flag === "--client") (args.client = value, (i += 1));
@@ -54,11 +73,11 @@ function parseArgs(argv) {
   return args;
 }
 
-function readJson(path, fallback) {
+function readJson(path, fallback, parse = parseJsonc) {
   try {
     if (!existsSync(path)) return fallback;
     const text = readFileSync(path, "utf8");
-    return parseJsonc(text) ?? fallback;
+    return parse(text) ?? fallback;
   } catch {
     return fallback;
   }
@@ -72,9 +91,17 @@ function writeJsonIfChanged(path, value) {
     } catch {
     }
   }
+  return writeText(path, next);
+}
+
+function writeText(path, text) {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, next);
+  writeFileSync(path, text);
   return true;
+}
+
+function writeIdentity(path, value) {
+  return writeText(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function globalInstallPresent() {
@@ -82,16 +109,35 @@ function globalInstallPresent() {
 }
 
 function isPluginRepo(repoRoot) {
-  const root = resolve(repoRoot);
-  if (root === PLUGIN_ROOT) return true;
-  const name = readJson(join(root, "package.json"), {}).name ?? "";
-  return existsSync(join(root, MCP_ENTRYPOINT)) && /(^|\/)agent-memory-plugin$/.test(name);
+  const real = (path) => {
+    try {
+      const resolved = realpathSync.native(path);
+      return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    } catch {
+      return "";
+    }
+  };
+  const root = real(repoRoot);
+  return root !== "" && root === real(PLUGIN_ROOT);
 }
 
-function planMcp(repoRoot, global, actions) {
+function readMcpSettings(path, label, notes, parse) {
+  const config = readJson(path, null, parse);
+  if (config && typeof config === "object" && !Array.isArray(config)) return config;
+  if (!existsSync(path)) return {};
+  notes.push(`${label}: the config could not be read as a JSON object, so it was left alone`);
+  return null;
+}
+
+function planMcp(repoRoot, global, actions, notes) {
   const path = join(repoRoot, ".mcp.json");
-  const config = readJson(path, {});
+  const config = readMcpSettings(path, ".mcp.json", notes);
+  if (!config) return;
   const servers = config.mcpServers && typeof config.mcpServers === "object" ? config.mcpServers : {};
+  if (Object.hasOwn(servers, "memory") && !isOurServer(jsonServerArgv(servers.memory), repoRoot)) {
+    notes.push(foreignMemoryNote(".mcp.json"));
+    return;
+  }
   const wanted = global ? { command: "agent-memory-mcp" } : { command: "node", args: [`./${MCP_ENTRYPOINT}`] };
   if (JSON.stringify(servers.memory) === JSON.stringify(wanted)) return;
 
@@ -104,22 +150,37 @@ function planMcp(repoRoot, global, actions) {
   });
 }
 
-function planOpenCode(repoRoot, global, actions) {
+function parseOpenCodeConfig(text) {
+  const quotedKeys = stripComments(text).replace(
+    /"(?:\\[\s\S]|[^"\\])*"|([,{]\s*)([A-Za-z_$][\w$]*)(?=\s*:)/g,
+    (match, prefix, key) => key === undefined ? match : `${prefix}"${key}"`
+  );
+  return JSON.parse(stripTrailingCommas(quotedKeys));
+}
+
+function planOpenCode(repoRoot, global, actions, notes) {
   if (isPluginRepo(repoRoot)) return;
 
   const path = join(repoRoot, "opencode.json");
-  const hadComments = existsSync(path) && !isPlainJson(readFileSync(path, "utf8"));
-  const config = readJson(path, {});
+  const config = readMcpSettings(path, "opencode.json", notes, parseOpenCodeConfig);
+  if (!config) return;
   const mcp = config.mcp && typeof config.mcp === "object" ? config.mcp : {};
-  const servers = mcp.servers && typeof mcp.servers === "object" ? mcp.servers : {};
+  const servers = openCodeServerMap(mcp);
+  const current = servers.memory;
+  if (Object.hasOwn(servers, "memory") && !isOurServer(openCodeServerArgv(current), repoRoot)) {
+    notes.push(foreignMemoryNote("opencode.json"));
+    return;
+  }
   const wanted = global
     ? { type: "local", command: ["agent-memory-mcp"], environment: { AGENT_MEMORY_MCP_HOST: "opencode" } }
     : { type: "local", command: ["node", "./.agent-memory/mcp/memory-server.mjs"], environment: { AGENT_MEMORY_MCP_HOST: "opencode" } };
   if (JSON.stringify(servers.memory) === JSON.stringify(wanted)) return;
 
+  const hadComments = existsSync(path) && !isPlainJson(readFileSync(path, "utf8"));
+  const updated = { ...servers, memory: wanted };
   actions.push({
     label: `opencode.json: register the memory MCP server${hadComments ? " (comments in the file will not survive; it is rewritten as plain JSON)" : ""}`,
-    apply: () => writeJsonIfChanged(path, { ...config, mcp: { ...mcp, servers: { ...servers, memory: wanted } } })
+    apply: () => writeJsonIfChanged(path, { ...config, mcp: servers === mcp ? updated : { ...mcp, servers: updated } })
   });
 }
 
@@ -129,20 +190,24 @@ function planHooks(repoRoot, mode, global, actions) {
   planClaudeHookFile(path, readJson(path, {}), actions);
 }
 
-function planCursor(repoRoot, global, actions) {
+function planCursor(repoRoot, global, actions, notes) {
   if (isPluginRepo(repoRoot)) return;
 
   const mcpPath = join(repoRoot, ".cursor", "mcp.json");
-  const config = readJson(mcpPath, {});
-  const servers = config.mcpServers && typeof config.mcpServers === "object" ? config.mcpServers : {};
-  const wanted = global
-    ? { command: "agent-memory-mcp" }
-    : { command: "node", args: ["./.agent-memory/mcp/memory-server.mjs"] };
-  if (JSON.stringify(servers.memory) !== JSON.stringify(wanted)) {
-    actions.push({
-      label: ".cursor/mcp.json: register the memory MCP server",
-      apply: () => writeJsonIfChanged(mcpPath, { ...config, mcpServers: { ...servers, memory: wanted } })
-    });
+  const config = readMcpSettings(mcpPath, ".cursor/mcp.json", notes);
+  if (config) {
+    const servers = config.mcpServers && typeof config.mcpServers === "object" ? config.mcpServers : {};
+    const wanted = global
+      ? { command: "agent-memory-mcp" }
+      : { command: "node", args: ["./.agent-memory/mcp/memory-server.mjs"] };
+    if (Object.hasOwn(servers, "memory") && !isOurServer(jsonServerArgv(servers.memory), repoRoot)) {
+      notes.push(foreignMemoryNote(".cursor/mcp.json"));
+    } else if (JSON.stringify(servers.memory) !== JSON.stringify(wanted)) {
+      actions.push({
+        label: ".cursor/mcp.json: register the memory MCP server",
+        apply: () => writeJsonIfChanged(mcpPath, { ...config, mcpServers: { ...servers, memory: wanted } })
+      });
+    }
   }
 
   const rulePath = join(repoRoot, ".cursor", "rules", "agent-memory.mdc");
@@ -239,30 +304,51 @@ function registryWouldOutliveRepo(repoRoot, registryPath) {
   return pathIsInside(repoRoot, temp) && !pathIsInside(registryPath, temp);
 }
 
-function planRegistry(repoRoot, identity, actions) {
+function planRegistry(repoRoot, identity, files, actions, { needed, refresh }) {
   const home = process.env.AGENT_MEMORY_HOME || join(homedir(), ".agent-memory");
   const path = join(home, "projects.json");
-  if (registryWouldOutliveRepo(repoRoot, path)) return;
+  if (!needed && registryWouldOutliveRepo(repoRoot, path)) return;
   const registry = readJson(path, { schemaVersion: 1, projects: [] });
   const projects = Array.isArray(registry.projects) ? registry.projects : [];
   const root = resolve(repoRoot);
-  const found = projects.find((p) => samePath(p.projectRoot, root));
-  const sameClient = (found?.clientId || "") === (identity.clientId || "");
-  if (found && found.projectId === identity.projectId && sameClient) return;
+  const found = projects.find((p) => samePath(p?.projectRoot, root));
+  if (refresh && found) return;
+  const acceptedIdentity = {};
+  if (!refresh) {
+    for (const [file, config] of files) {
+      const { clientId, tenantId, company } = identitySettings(config);
+      const companyFingerprint = Object.keys(company).length ? companySettingsFingerprint(company) : "";
+      if (clientId) console.log(`client             ${shownValue(clientId)} (${file})`);
+      if (tenantId) console.log(`tenant             ${shownValue(tenantId)} (${file})`);
+      if (companyFingerprint) {
+        const { enabled, actorRole } = resolveCompanyMemoryAccess(company);
+        console.log(`company access     ${enabled ? "enabled" : "disabled"}, role ${shownValue(actorRole) || "(none)"} (${file})`);
+      }
+      if (clientId || tenantId || companyFingerprint) {
+        acceptedIdentity[file] = { clientId, tenantId, companyFingerprint };
+      }
+    }
+  }
+  const primaryFile = IDENTITY_FILES.find((file) => files.has(file));
+  const { clientId, tenantId } = acceptedIdentity[primaryFile] ?? {};
+  if (found?.projectId === identity.projectId && (found.clientId || "") === (clientId || "") &&
+      (found.tenantId || "") === (tenantId || "") &&
+      JSON.stringify(found.acceptedIdentity) === JSON.stringify(acceptedIdentity)) return;
 
   actions.push({
-    label: `user registry: record ${identity.projectId}`,
+    label: `user registry: record ${shownValue(identity.projectId)}`,
     apply: () => {
       const entry = {
         projectRoot: root,
         projectId: identity.projectId,
-        ...(identity.tenantId ? { tenantId: identity.tenantId } : {}),
-        ...(identity.clientId ? { clientId: identity.clientId } : {}),
+        ...(tenantId ? { tenantId } : {}),
+        ...(clientId ? { clientId } : {}),
+        acceptedIdentity,
         repoBinding: currentRepoBinding(root),
         updatedAt: new Date().toISOString()
       };
       registry.schemaVersion = 1;
-      registry.projects = [...projects.filter((p) => !samePath(p.projectRoot, root)), entry];
+      registry.projects = [...projects.filter((p) => !samePath(p?.projectRoot, root)), entry];
       return writeJsonIfChanged(path, registry);
     }
   });
@@ -290,10 +376,10 @@ export function workspaceSlug(name) {
     .replace(/-+$/g, "");
 }
 
-async function fetchTags(repoRoot) {
+async function fetchTags(repoRoot, identityFiles) {
   let context;
   try {
-    context = resolveMemoryContext({ repoRoot });
+    context = resolveMemoryContext({ repoRoot, identityFiles });
   } catch (error) {
     console.error(`  (tags: could not resolve credentials: ${error.message})`);
     return null;
@@ -303,15 +389,13 @@ async function fetchTags(repoRoot) {
     return null;
   }
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
     const authorized = memoryHeadersForRequest(context, {});
     const res = await memoryFetch(`${context.baseUrl.replace(/\/+$/, "")}/v1/tags`, {
       headers: authorized.headers,
-      signal: controller.signal
+      signal: AbortSignal.timeout(5000)
     });
-    clearTimeout(timer);
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       console.error(`  (tags: HTTP ${res.status} from ${context.baseUrl})`);
       return null;
     }
@@ -323,10 +407,10 @@ async function fetchTags(repoRoot) {
   }
 }
 
-async function fetchClients(repoRoot) {
+async function fetchClients(repoRoot, identityFiles) {
   let context;
   try {
-    context = resolveMemoryContext({ repoRoot });
+    context = resolveMemoryContext({ repoRoot, identityFiles });
   } catch (error) {
     console.error(`  (client registry: could not resolve credentials: ${error.message})`);
     return null;
@@ -337,15 +421,13 @@ async function fetchClients(repoRoot) {
   }
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
     const authorized = memoryHeadersForRequest(context, {});
     const res = await memoryFetch(`${context.baseUrl.replace(/\/+$/, "")}/v1/clients`, {
       headers: authorized.headers,
-      signal: controller.signal
+      signal: AbortSignal.timeout(5000)
     });
-    clearTimeout(timer);
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       console.error(`  (client registry: HTTP ${res.status} from ${context.baseUrl})`);
       return null;
     }
@@ -357,19 +439,19 @@ async function fetchClients(repoRoot) {
   }
 }
 
-function assertsProjectIdFor(repoRoot, args) {
-  const committed = readJson(join(repoRoot, ".agent-memory", "project.json"), {});
-  return Boolean(args.project || args.upgradeId || args.writeIdentity || args.workspace || committed.projectId);
+function assertedId(config) {
+  return config?.projectId || config?.project_id || "";
 }
 
-function planIdentity(repoRoot, identity, args, actions) {
-  const path = join(repoRoot, ".agent-memory", "project.json");
-  const asked = args.writeIdentity || args.client || args.tenant || args.project || args.upgradeId
-    || args.workspace || (args.tags && args.tags.length > 0) || (args.removeTags && args.removeTags.length > 0);
+function planIdentity(repoRoot, identity, args, { configs, files }, actions) {
+  const file = IDENTITY_FILES[0];
+  const path = join(repoRoot, file);
+  const asked = !args.refresh && (args.writeIdentity || args.client || args.tenant || args.project || args.upgradeId
+    || args.workspace || args.tags.length > 0 || args.removeTags.length > 0);
   if (!asked) return;
 
-  const existing = readJson(path, {});
-  const assertsProjectId = assertsProjectIdFor(repoRoot, args);
+  const existing = configs.get(file) ?? {};
+  const assertsProjectId = args.project || args.upgradeId || args.writeIdentity || args.workspace || assertedId(existing);
   const changesTags = (args.tags && args.tags.length > 0) || (args.removeTags && args.removeTags.length > 0);
   const tagsAfter = changesTags
     ? normalizeTags([...(existing.tags ?? []), ...(args.tags ?? [])]).filter((tag) => !(args.removeTags ?? []).includes(tag))
@@ -380,7 +462,7 @@ function planIdentity(repoRoot, identity, args, actions) {
     ...(assertsProjectId
       ? {
           projectId:
-            args.project || args.upgradeId || args.workspace ? identity.projectId : existing.projectId || identity.projectId
+            args.project || args.upgradeId || args.workspace ? identity.projectId : assertedId(existing) || identity.projectId
         }
       : {}),
     ...(args.tenant ? { tenantId: args.tenant } : {}),
@@ -390,61 +472,78 @@ function planIdentity(repoRoot, identity, args, actions) {
     ...(args.project ? { projectIdPinned: true } : {}),
     repoBinding: currentRepoBinding(repoRoot)
   };
-  if (!args.tenant) delete next.tenantId;
   if (tagsAfter && tagsAfter.length === 0) delete next.tags;
-  if (existsSync(path) && JSON.stringify(next) === JSON.stringify({ ...existing, ...next })
-      && next.projectId === existing.projectId
-      && next.clientId === existing.clientId
-      && next.tenantId === existing.tenantId
-      && JSON.stringify(next.tags ?? null) === JSON.stringify(existing.tags ?? null)
-      && next.kind === existing.kind) {
-    if (JSON.stringify(currentRepoBinding(repoRoot)) === JSON.stringify(existing.repoBinding)) return;
-  }
+  files.set(file, next);
+  if (JSON.stringify(existing) === JSON.stringify(next)) return;
   const changes = [(args.project || args.upgradeId) && "projectId", args.client && "clientId", args.tenant && "tenantId",
     changesTags && "tags"]
     .filter(Boolean)
     .join(", ");
-  const label = existsSync(path)
+  const label = configs.has(file)
     ? `.agent-memory/project.json: update (${changes || "repoBinding"})`
     : args.workspace
-      ? `.agent-memory/project.json: create workspace "${identity.projectId}"`
+      ? `.agent-memory/project.json: create workspace "${shownValue(identity.projectId)}"`
     : !assertsProjectId && !identity.clientId && changesTags
       ? ".agent-memory/project.json: record the folder's tags"
     : assertsProjectId
-      ? `.agent-memory/project.json: pin project "${identity.projectId}"`
-      : `.agent-memory/project.json: file this repo under client "${identity.clientId}"`;
-  actions.push({ label, apply: () => writeJsonIfChanged(path, next) });
+      ? `.agent-memory/project.json: pin project "${shownValue(identity.projectId)}"`
+      : `.agent-memory/project.json: file this repo under client "${shownValue(identity.clientId)}"`;
+  actions.push({ label, apply: () => writeIdentity(path, next) });
 }
 
-function planSecondaryIdentity(repoRoot, identity, assertsProjectId, actions) {
-  const path = join(repoRoot, ".codex", "memory-project.json");
-  if (!existsSync(path)) return;
-  const existing = readJson(path, {});
-  const next = {
-    ...existing,
-    ...(assertsProjectId || existing.projectId ? { projectId: identity.projectId } : {}),
-    ...(identity.clientId ? { clientId: identity.clientId } : {}),
-    repoBinding: currentRepoBinding(repoRoot)
-  };
-  delete next.tenantId;
-  if (JSON.stringify(existing) === JSON.stringify(next)) return;
-  actions.push({
-    label: ".codex/memory-project.json: match the canonical identity",
-    apply: () => writeJsonIfChanged(path, next)
-  });
+function planIdentityBindings(repoRoot, identity, args, files, actions) {
+  const canonical = IDENTITY_FILES[0];
+  const repoBinding = currentRepoBinding(repoRoot);
+  for (const file of IDENTITY_FILES) {
+    const existing = files.get(file);
+    if (!existing) continue;
+    const path = join(repoRoot, file);
+    if (!lstatSync(dirname(path), { throwIfNoEntry: false })?.isDirectory() ||
+        !lstatSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+    const syncSecondary = file !== canonical && !args.refresh;
+    const next = {
+      ...existing,
+      ...(syncSecondary && (assertedId(files.get(canonical)) || assertedId(existing)) ? { projectId: identity.projectId } : {}),
+      ...(syncSecondary && args.client ? { clientId: identity.clientId } : {}),
+      ...(syncSecondary && args.tenant ? { tenantId: args.tenant } : {}),
+      repoBinding
+    };
+    if (JSON.stringify(existing) === JSON.stringify(next)) continue;
+    files.set(file, next);
+    actions.push({ label: `${file}: update identity binding`, apply: () => writeIdentity(path, next) });
+  }
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const repoRoot = resolve(args.repo);
 
+  const snapshot = readIdentitySnapshot(repoRoot);
+  const { files, problems } = snapshot;
+  if (problems.length) {
+    console.error(problems.join("\n"));
+    return 1;
+  }
   const derived = deriveProjectIdentity(repoRoot);
-  const committed = readJson(join(repoRoot, ".agent-memory", "project.json"), null);
+  if (args.fromMcp) {
+    const context = resolveMemoryContext({ repoRoot, requireProjectIdentity: true, identityFiles: files });
+    const notice = identityAdoptionNotice(context, { projectId: args.project, clientId: args.client });
+    if (notice) {
+      console.error(notice);
+      return 1;
+    }
+  }
+  const committed = files.values().next().value;
+  const committedId = assertedId(committed);
+  const committedSettings = identitySettings(committed ?? {});
+  const refreshContext = args.refresh
+    ? resolveMemoryContext({ repoRoot, requireProjectIdentity: true, identityFiles: files })
+    : null;
   const legacyId =
-    committed?.projectId &&
+    typeof committedId === "string" && committedId &&
     committed.projectIdPinned !== true &&
-    !committed.projectId.includes("/") &&
-    derived?.projectId?.endsWith(`/${committed.projectId}`)
+    !committedId.includes("/") &&
+    derived?.projectId?.endsWith(`/${committedId}`)
       ? derived.projectId
       : "";
 
@@ -466,23 +565,23 @@ async function main() {
       return 1;
     }
     workspaceId = `workspace/${slug}`;
-    if (committed?.projectId && committed.projectId !== workspaceId) {
+    if (committedId && committedId !== workspaceId) {
       console.error("");
-      console.error(`This folder is already "${committed.projectId}", and "${workspaceId}" would file its memories elsewhere.`);
+      console.error(`This folder is already "${shownValue(committedId)}", and "${workspaceId}" would file its memories elsewhere.`);
       console.error("Rerun with the same --workspace name, or delete .agent-memory/project.json to start a new workspace.");
       return 1;
     }
   }
   const isWorkspace = Boolean(workspaceId) || committed?.kind === "workspace";
+  const own = !derived && !committedId && !args.project && !workspaceId ? folderIdentity(repoRoot) : null;
 
   const identity = {
-    projectId: workspaceId
+    projectId: refreshContext ? refreshContext.projectId : workspaceId
       ? workspaceId
       : args.project
       ? normaliseProjectId(args.project)
-      : legacyId || committed?.projectId || derived?.projectId || "",
-    tenantId: args.tenant || committed?.tenantId || "",
-    clientId: args.client || committed?.clientId || ""
+      : legacyId || committedId || derived?.projectId || own?.projectId || "",
+    clientId: refreshContext ? refreshContext.clientId : args.client || committedSettings.clientId
   };
 
   console.log("");
@@ -517,18 +616,25 @@ async function main() {
     return 1;
   }
 
-  const source = workspaceId
+  const adopting = Boolean(committedId) && identity.projectId === committedId && !committedIdTrusted(repoRoot, committedId);
+
+  const source = args.refresh ? "" : workspaceId
     ? " (--workspace)"
     : args.project
     ? " (--project)"
     : legacyId
-      ? ` (upgraded from "${committed.projectId}")`
-      : committed?.projectId
+      ? ` (upgraded from "${shownValue(committedId)}")`
+      : committedId
         ? " (committed)"
-        : " (derived from the git remote)";
-  console.log(`project            ${identity.projectId}${source}`);
+        : own
+          ? " (this folder's own id: no git remote)"
+          : " (derived from the git remote)";
+  console.log(`project            ${shownValue(identity.projectId)}${source}`);
+  if (adopting) {
+    console.log("note               that id comes from a file in this folder; setting the folder up makes memory read and write there.");
+  }
 
-  const registry = args.client || args.listClients ? await fetchClients(repoRoot) : null;
+  const registry = args.client || args.listClients ? await fetchClients(repoRoot, files) : null;
 
   if (args.listClients) {
     console.log("");
@@ -553,15 +659,13 @@ async function main() {
     const known = registry.map((client) => String(client.client_id));
     if (!known.includes(identity.clientId.toLowerCase())) {
       console.error("");
-      console.error(`Client "${identity.clientId}" is not in the registry.`);
+      console.error(`Client "${shownValue(identity.clientId)}" is not in the registry.`);
       console.error(known.length ? `Known clients: ${known.join(", ")}` : "No clients exist yet.");
       console.error("An admin creates one with POST /v1/admin/clients.");
       return 1;
     }
     identity.clientId = identity.clientId.toLowerCase();
   }
-
-  if (identity.clientId) console.log(`client             ${identity.clientId}`);
 
   if (args.untags.length > 0) {
     const malformed = args.untags.filter((tag) => !TAG_PATTERN.test(tag));
@@ -598,7 +702,7 @@ async function main() {
       console.error(`A folder carries at most ${MAX_TAGS} tags; this would make ${wanted.length}.`);
       return 1;
     }
-    const known = await fetchTags(repoRoot);
+    const known = await fetchTags(repoRoot, files);
     if (known === null) {
       console.log("tags               kept without checking: the service could not be asked (rerun later to verify)");
     } else {
@@ -624,21 +728,32 @@ async function main() {
   console.log("");
 
   const actions = [];
+  const notes = [];
   const identityArgs = { ...args, upgradeId: Boolean(legacyId) };
-  planIdentity(repoRoot, identity, identityArgs, actions);
-  planSecondaryIdentity(repoRoot, identity, assertsProjectIdFor(repoRoot, identityArgs), actions);
-  planMcp(repoRoot, global, actions);
-  planOpenCode(repoRoot, global, actions);
+  planIdentity(repoRoot, identity, identityArgs, snapshot, actions);
+  planIdentityBindings(repoRoot, identity, args, files, actions);
+  planMcp(repoRoot, global, actions, notes);
+  planOpenCode(repoRoot, global, actions, notes);
   planHooks(repoRoot, args.hooks, global, actions);
-  planCursor(repoRoot, global, actions);
+  planCursor(repoRoot, global, actions, notes);
   planCodexHooks(repoRoot, args.hooks, global, actions);
   planInstructions(repoRoot, actions);
-  if (!(isWorkspace && !existsSync(join(repoRoot, ".git")))) planGitignore(repoRoot, actions);
-  planRegistry(repoRoot, identity, actions);
+  if (!((isWorkspace || own) && !existsSync(join(repoRoot, ".git")))) planGitignore(repoRoot, actions);
+  if (refreshContext?.ignoredIdentity.length) {
+    console.log("note               ignored identity settings require an explicit agent-memory-init in this folder.");
+  } else {
+    planRegistry(repoRoot, identity, files, actions, {
+      needed: Boolean(files.size || args.client || args.tenant || args.tags.length)
+        || (!own && identity.projectId !== derived?.projectId),
+      refresh: args.refresh
+    });
+  }
+
+  for (const note of notes) console.log(`  note  ${note}`);
 
   if (actions.length === 0) {
     console.log("Nothing to do: this repo is already set up.");
-    const report = inspectMemorySetup(repoRoot);
+    const report = inspectMemorySetup(repoRoot, { identityFiles: files });
     for (const warning of report.warnings ?? []) console.log(`  note  ${warning.surface}: ${warning.message}`);
     return 0;
   }
@@ -660,7 +775,7 @@ async function main() {
   console.log("");
   console.log(`${changed} file(s) changed.`);
 
-  const report = inspectMemorySetup(repoRoot);
+  const report = inspectMemorySetup(repoRoot, { identityFiles: files });
   if (!report.identityOk) {
     console.log("");
     console.log("Identity still has a blocking problem:");
@@ -677,8 +792,8 @@ async function main() {
 }
 
 try {
-  process.exit(await main());
+  process.exitCode = await main();
 } catch (error) {
   console.error(`init-project failed: ${error?.stack || error}`);
-  process.exit(2);
+  process.exitCode = 2;
 }

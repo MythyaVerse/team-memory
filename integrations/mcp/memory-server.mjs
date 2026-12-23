@@ -7,13 +7,21 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   defaultRegistryPath,
+  describeIgnoredIdentity,
+  folderProjectsEnabled,
+  IDENTITY_FILES,
+  identityAdoptionNotice,
+  isPlainFolder,
   isProjectRoot,
   MAX_TAGS,
   TAG_PATTERN,
   memoryHeadersForRequest,
   pluginVersion,
+  readIdentitySnapshot,
   requireMemoryContext,
-  resolveMemoryContext
+  resolveMemoryContext,
+  resolveRepoRoot,
+  shownValue
 } from "../../scripts/memory/client-context.mjs";
 import { isTransientApiError, pendingWriteStatus, queuePendingWrite, replayPendingWrites } from "../../scripts/memory/offline-queue.mjs";
 import {
@@ -52,10 +60,11 @@ function rootSummary() {
   return parts.join(" ");
 }
 
-function applyContext(repoRoot = "", repoRootSource = "") {
+function applyContext(repoRoot = "", repoRootSource = "", { recordFolder = true } = {}) {
   const resolved = resolveMemoryContext({
     ...(repoRoot ? { repoRoot, repoRootSource } : {}),
-    requireProjectIdentity: true
+    requireProjectIdentity: true,
+    recordFolder
   });
   CONTEXT = resolved;
   REPO_ROOT = resolved.repoRoot || "";
@@ -72,7 +81,7 @@ function applyContext(repoRoot = "", repoRootSource = "") {
   ROOT_NOTE = resolved.repoRootInvalidOverride
     ? `AGENT_MEMORY_REPO_ROOT was ignored: it is not a project directory.`
     : "";
-  log(`resolved root=${REPO_ROOT || "(none)"} source=${ROOT_SOURCE} cwd=${process.cwd()} project=${PROJECT || "(uninitialized)"}${ROOT_INVALID ? ` ignored-override=${ROOT_INVALID}` : ""}${DISABLED_REASON ? " disabled=uninitialized" : ""}`);
+  log(`resolved root=${REPO_ROOT || "(none)"} source=${ROOT_SOURCE} cwd=${process.cwd()} project=${shownValue(PROJECT) || "(uninitialized)"}${ROOT_INVALID ? ` ignored-override=${ROOT_INVALID}` : ""}${DISABLED_REASON ? " disabled=uninitialized" : ""}`);
 }
 
 function refreshContext() {
@@ -93,6 +102,7 @@ function requestClientRoots(timeoutMs = 1500) {
     PENDING_ROOTS.set(id, (message) => {
       clearTimeout(timer);
       const roots = Array.isArray(message?.result?.roots) ? message.result.roots : [];
+      const folders = [];
       for (const entry of roots) {
         const raw = typeof entry === "string" ? entry : entry?.uri;
         if (!raw) continue;
@@ -104,16 +114,19 @@ function requestClientRoots(timeoutMs = 1500) {
             continue;
           }
         }
-        const root = resolve(candidate);
-        if (isProjectRoot(root)) {
-          resolveRoots(root);
-          return;
-        }
+        folders.push(resolve(candidate));
       }
-      resolveRoots("");
+      resolveRoots(pickClientRoot(folders));
     });
     send({ jsonrpc: "2.0", id, method: "roots/list", params: {} });
   });
+}
+
+function pickClientRoot(folders) {
+  const project = folders.find((root) => isProjectRoot(root));
+  if (project) return project;
+  if (!folderProjectsEnabled() || resolveRepoRoot().source === "AGENT_MEMORY_REPO_ROOT") return "";
+  return folders.find((root) => isPlainFolder(root)) ?? "";
 }
 
 async function resolveRootAfterHandshake() {
@@ -340,15 +353,6 @@ async function fetchClientRegistry() {
   }
 }
 
-function committedFolderKind(root) {
-  try {
-    const file = JSON.parse(readFileSync(join(root, ".agent-memory", "project.json"), "utf8"));
-    return typeof file?.kind === "string" ? file.kind : "";
-  } catch {
-    return "";
-  }
-}
-
 function cleanTagInput(value, field) {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error(`${field} must be a list of namespace:slug tags, such as team:sales`);
@@ -397,6 +401,13 @@ async function initializeProject(args = {}) {
     throw new Error("memory_initialize_project initializes only the calling MCP host. Remove hosts/host arguments and call it from the target host.");
   }
 
+  const repoRoot = CONTEXT.repoRoot;
+  const { configs, files, problems } = readIdentitySnapshot(repoRoot);
+  if (problems.length) throw new Error(problems.join("\n"));
+  const context = resolveMemoryContext({ repoRoot, requireProjectIdentity: true, identityFiles: files });
+  const adoptionNotice = identityAdoptionNotice(context, args);
+  if (adoptionNotice) throw new Error(adoptionNotice);
+
   const host = currentHost();
   const workspace = typeof args.workspace === "string" ? args.workspace.trim() : "";
   if (args.workspace !== undefined && args.workspace !== null && typeof args.workspace !== "string") {
@@ -408,7 +419,7 @@ async function initializeProject(args = {}) {
   if (both.length > 0) throw new Error(`tags and removeTags both name ${both.join(", ")}; choose one.`);
 
   const touchesOnlyLabels = !workspace && !args.projectId && Boolean(tags.length || removeTags.length || args.clientId)
-    && committedFolderKind(CONTEXT.repoRoot) === "workspace";
+    && configs.get(IDENTITY_FILES[0])?.kind === "workspace";
   let hooksChoice = args.hooks;
   let hooksLeftAlone = false;
   if ((host === "codex" || host === "claude") && hooksChoice === undefined) {
@@ -442,7 +453,7 @@ async function initializeProject(args = {}) {
 
   await requireKnownTags(tags);
 
-  const initArgs = [initScript, "--repo", CONTEXT.repoRoot, "--hooks", hooks];
+  const initArgs = [initScript, "--repo", repoRoot, "--hooks", hooks, "--from-mcp"];
   if (workspace) initArgs.push("--workspace", workspace);
   for (const tag of tags) initArgs.push("--tag", tag);
   for (const tag of removeTags) initArgs.push("--untag", tag);
@@ -459,15 +470,15 @@ async function initializeProject(args = {}) {
   const summary = [
     `host: ${host}${CLIENT_NAME ? ` (${CLIENT_NAME})` : ""}`,
     `hooks: ${hooksLeftAlone ? "unchanged (left as they were)" : hooks}`,
-    `memory id: ${PROJECT || "(none)"}`,
-    `client: ${CLIENT || "(none)"}`,
+    `memory id: ${shownValue(PROJECT) || "(none)"}`,
+    `client: ${shownValue(CLIENT) || "(none)"}`,
     `tags on this folder now: ${folderTags.length ? folderTags.join(", ") : "(none)"}`,
     "",
     output || `project memory setup completed for ${CONTEXT.repoRoot}`,
     "",
     DISABLED_REASON
       ? `Memory is still disabled: ${DISABLED_REASON}`
-      : `Memory tools are active now for ${PROJECT}. The read and write tools work in this session, and every memory written here carries the tags above.`
+      : `Memory tools are active now for ${shownValue(PROJECT)}. The read and write tools work in this session, and every memory written here carries the tags above.`
   ].join("\n");
 
   if (!CLIENT) {
@@ -502,7 +513,9 @@ const SETUP_TOOL = {
     "a folder in words (\"this is the Acme client folder, sales stuff\"); never tell them to run a command. For a " +
     "folder that is not a git repo give workspace (its name); for a code repo leave workspace out. First call " +
     "memory_tags to find the client, product and team ids, then pass clientId and tags. Ask the user only when the " +
-    "client or the name is genuinely unclear. Client ids and tags come from shared lists and cannot be invented " +
+    "client or the name is genuinely unclear, or when setup reports ignored identity settings. " +
+    "After the person confirms those settings, repeat the projectId and any clientId named by the file. " +
+    "Client ids and tags come from shared lists and cannot be invented " +
     "(an unknown tag is refused with the valid ones). Call it again on a set-up folder to add or remove tags or add a client. " +
     "It does not read or write memory records.",
   inputSchema: {
@@ -701,7 +714,7 @@ async function checkSystemUpdates(args = {}) {
       lines.push(`  gone    ${project.projectId}  (${project.root} no longer exists)`);
       continue;
     }
-    const outcome = await initializerFor(project.root, ["--check"]);
+    const outcome = await initializerFor(project.root, ["--check", "--refresh"]);
     lines.push(`  ${outcome.ok ? "ok     " : "refresh"} ${project.projectId}${outcome.ok ? "" : `  -- ${outcome.detail}`}`);
   }
 
@@ -726,7 +739,7 @@ async function updateSystemInstall(args = {}) {
 
   lines.push(`${live.length} registered project(s) to refresh  --  ${path}`);
   for (const project of live) {
-    const outcome = await initializerFor(project.root, []);
+    const outcome = await initializerFor(project.root, ["--refresh"]);
     lines.push(`  ${outcome.ok ? "ok  " : "FAIL"}  ${project.projectId}${outcome.ok ? "" : `  -- ${outcome.detail}`}`);
   }
   for (const project of gone) {
@@ -1322,6 +1335,9 @@ function describeWorkspace() {
     `status:  ${DISABLED_REASON ? `disabled -- ${DISABLED_REASON}` : "memory read/write tools are exposed"}`
   ];
   if (CONTEXT?.tags?.length) lines.splice(4, 0, `tags:    ${CONTEXT.tags.join(", ")}`);
+  for (const entry of CONTEXT?.ignoredIdentity ?? []) {
+    lines.push(`ignored: ${describeIgnoredIdentity(entry)}`);
+  }
   if (ROOT_INVALID) {
     lines.push(`ignored: AGENT_MEMORY_REPO_ROOT=${ROOT_INVALID} (not a project directory)`);
   }
@@ -1384,7 +1400,7 @@ const PERSONAL_TASK_TOOLS = TOOLS
 const PERSONAL_TASK_TOOL_MAP = new Map(PERSONAL_TASK_TOOLS.map((tool) => [tool.name, tool]));
 
 function personalOnlyMode() {
-  return Boolean(DISABLED_REASON && CONTEXT?.apiKey && !isProjectRoot(REPO_ROOT));
+  return Boolean(DISABLED_REASON && CONTEXT?.apiKey && (!isProjectRoot(REPO_ROOT) || (!PROJECT && !CONTEXT.projectIdentityPath)));
 }
 
 function personalModeTools() {

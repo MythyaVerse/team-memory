@@ -86,5 +86,5 @@ try {
 } catch (error) {
   const failure = classifyMemoryFailure(error);
   console.error(`error: ${failure.kind === MEMORY_FAILURE.MACHINE_NOT_APPROVED ? machineNotApprovedSentence(failure.machineStatus) : error.message}`);
-  process.exit(1);
+  process.exitCode = 1;
 }

@@ -28,7 +28,7 @@ import {
   planSupersessions
 } from "./consolidation";
 import { type RankedRow, rrfFuse, computeRecencyBoostFactor, getSourceTierFactor, salienceBoostFactor, unreadDecayFactor } from "./rrf";
-import type { RecallMode, StructuredIntent, StructuredParams } from "./structured";
+import { cutText, MAX_ENTITY_CHARS, MAX_QUERY_CHARS, type RecallMode, type StructuredIntent, type StructuredParams } from "./structured";
 
 const ARCHIVE_AFTER_DAYS = 180;
 const ARCHIVE_MAX_PER_RUN = 1000;
@@ -175,6 +175,13 @@ function withoutEmbedding(row: Record<string, unknown>): Record<string, unknown>
 
 function escapeLike(input: string): string {
   return input.replace(/[\\%_]/g, (char) => `\\${char}`);
+}
+
+const MAX_QUERY_WORDS = 64;
+
+function queryFromWords(words: string[], operator: "|" | "&"): string | null {
+  if (!words.length) return null;
+  return words.map((word) => `'${word.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`).join(` ${operator} `);
 }
 
 const FILED_CLIENT =
@@ -1718,7 +1725,28 @@ export class MemoryRepository {
     return result.rows[0];
   }
 
+  private async firstQueryWords(query: string): Promise<string[] | null> {
+    if (query.length <= MAX_QUERY_WORDS) return null;
+    const res = await this.pool.query<{ words: string[] | null }>(
+      `SELECT CASE WHEN EXISTS (
+         SELECT 1 FROM ts_debug('english', $1) WHERE lexemes IS NOT NULL OFFSET $2
+       ) THEN ARRAY(
+         SELECT lexeme FROM unnest(to_tsvector('english', $1)) ORDER BY positions[1], lexeme LIMIT $2
+       ) END AS words`,
+      [query, MAX_QUERY_WORDS]
+    );
+    return res.rows[0].words;
+  }
+
   async search(input: SearchInput): Promise<Record<string, unknown>[]> {
+    input = {
+      ...input,
+      query: input.query === undefined ? undefined : cutText(input.query.trim(), MAX_QUERY_CHARS),
+      structuredParams: input.structuredParams?.entity
+        ? { ...input.structuredParams, entity: cutText(input.structuredParams.entity, MAX_ENTITY_CHARS) }
+        : input.structuredParams
+    };
+
     function buildFilters(input: SearchInput): { where: string[]; values: unknown[] } {
       const values: unknown[] = [];
       const where = [
@@ -1817,6 +1845,8 @@ export class MemoryRepository {
         ? vectorOrNull(await embedQuery(query, this.config), this.config)
         : null;
 
+    const words = query ? await this.firstQueryWords(query) : null;
+
     const armLimit = Math.min(limit(input.limit) * 3, 100);
 
     const logSearch = (resultCount: number, ranking = "rrf") => this.pool.query(
@@ -1850,7 +1880,7 @@ export class MemoryRepository {
       const { where, values } = buildFilters(input);
       const add = (value: unknown) => { values.push(value); return `$${values.length}`; };
       const vParam = vector ? add(vector) : null;
-      const qParam = query ? add(query) : null;
+      const qParam = query ? add(words ? queryFromWords(words, "|") : query) : null;
       const aParam = input.anchors?.length ? add(input.anchors) : null;
       const poolParam = add(armLimit);
       const w = { ...LINEAR_WEIGHTS, ...input.linearWeights };
@@ -1865,7 +1895,7 @@ export class MemoryRepository {
       const tsv = "to_tsvector('english', coalesce(content,'') || ' ' || coalesce(summary,''))";
       const res = await this.pool.query(
         `WITH kq AS (
-           SELECT ${qParam ? `nullif(replace(plainto_tsquery('english', ${qParam})::text, '&', '|'), '')::tsquery` : "NULL::tsquery"} AS tq
+           SELECT ${qParam ? (words ? `${qParam}::tsquery` : `nullif(replace(plainto_tsquery('english', ${qParam})::text, '&', '|'), '')::tsquery`) : "NULL::tsquery"} AS tq
          ),
          kw AS (
            SELECT id, ts_rank_cd(${tsv}, kq.tq, 1)::float8 AS text_score
@@ -1966,18 +1996,21 @@ export class MemoryRepository {
     let keywordRows: RankedRow[] = [];
     if (query) {
       const { where, values } = buildFilters(input);
-      values.push(query);
+      values.push(words ? queryFromWords(words, wordOnly ? "|" : "&") : query);
       const qParam = `$${values.length}`;
+      const wordsParam = wordOnly && words ? `$${values.push(words)}` : null;
       values.push(armLimit);
       const limitParam = `$${values.length}`;
 
       const tsv = "to_tsvector('english', coalesce(content,'') || ' ' || coalesce(summary,''))";
-      const tsQuery = wordOnly
-        ? `(nullif(replace(plainto_tsquery('english', ${qParam})::text, '&', '|'), '')::tsquery)`
-        : `plainto_tsquery('english', ${qParam})`;
+      const tsQuery = words
+        ? `${qParam}::tsquery`
+        : wordOnly
+          ? `(nullif(replace(plainto_tsquery('english', ${qParam})::text, '&', '|'), '')::tsquery)`
+          : `plainto_tsquery('english', ${qParam})`;
       const wordHits = wordOnly
         ? `(SELECT count(*) FROM unnest(tsvector_to_array(${tsv})) AS w
-              WHERE w = ANY(tsvector_to_array(to_tsvector('english', ${qParam})))) AS word_hits, `
+              WHERE w = ANY(${wordsParam ? `${wordsParam}::text[]` : `tsvector_to_array(to_tsvector('english', ${qParam}))`})) AS word_hits, `
         : "";
       const order = wordOnly ? "word_hits DESC, text_score DESC" : "text_score DESC";
 

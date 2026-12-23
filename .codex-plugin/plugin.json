@@ -1,5 +1,5 @@
 {
-  "version": "1.2.0",
+  "version": "1.3.0",
   "name": "agent-memory-plugin",
   "description": "Project-scoped memory for coding agents, with bounded context packets and setup tools.",
   "license": "SEE LICENSE IN LICENSE",

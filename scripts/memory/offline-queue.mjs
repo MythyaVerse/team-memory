@@ -1,19 +1,22 @@
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MEMORY_FAILURE, classifyMemoryFailure, sendWithTagFallback } from "./memory-errors.mjs";
+import { plainTarget, userProjectStateFolder, userProjectStatePath, writeAtomic } from "./user-project-state.mjs";
 
 export function pendingWritesDir(repoRoot) {
-  return join(repoRoot, ".agent-memory", "pending");
+  return userProjectStatePath(repoRoot, "pending");
 }
 
-export function plainTarget(file) {
+export function rejectedWriteCount(repoRoot) {
   try {
-    const stat = lstatSync(file);
-    return stat.isFile() && stat.nlink <= 1;
-  } catch (error) {
-    return error?.code === "ENOENT";
+    const dir = userProjectStateFolder(repoRoot, ["pending", "rejected"]);
+    return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith(".json")).length;
+  } catch {
+    return 0;
   }
 }
+
+export { plainTarget };
 
 export { isTransientApiError } from "./memory-errors.mjs";
 
@@ -29,8 +32,7 @@ function uniquePath(dir, name) {
 export function queuePendingWrite(repoRoot, { path = "/v1/memories", body, channel = "unknown", reason = "", failureKind = "" } = {}) {
   try {
     if (!body || typeof body !== "object") return null;
-    const dir = pendingWritesDir(repoRoot);
-    mkdirSync(dir, { recursive: true });
+    const dir = userProjectStateFolder(repoRoot, ["pending"], true);
     const queuedAt = new Date().toISOString();
     const entry = {
       queuedAt,
@@ -45,7 +47,7 @@ export function queuePendingWrite(repoRoot, { path = "/v1/memories", body, chann
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const file = uniquePath(dir, base);
       try {
-        writeFileSync(file, serialized, { flag: "wx" });
+        writeFileSync(file, serialized, { flag: "wx", mode: 0o600 });
         return file;
       } catch (error) {
         if (error?.code !== "EEXIST") throw error;
@@ -55,12 +57,12 @@ export function queuePendingWrite(repoRoot, { path = "/v1/memories", body, chann
     throw lastError ?? new Error("could not find a free queue filename");
   } catch (error) {
     try {
-      const errorLog = join(pendingWritesDir(repoRoot), "..", "queue-errors.log");
+      const errorLog = join(userProjectStateFolder(repoRoot, [], true), "queue-errors.log");
       if (plainTarget(errorLog)) {
         appendFileSync(
           errorLog,
-          `${new Date().toISOString()} queuePendingWrite failed: ${error?.message ?? error}
-`
+          `${new Date().toISOString()} queuePendingWrite failed: ${error?.message ?? error}\n`,
+          { mode: 0o600 }
         );
       }
     } catch {
@@ -70,14 +72,19 @@ export function queuePendingWrite(repoRoot, { path = "/v1/memories", body, chann
 }
 
 export function listPendingWrites(repoRoot) {
-  const dir = pendingWritesDir(repoRoot);
-  if (!existsSync(dir)) return [];
+  let dir;
+  try {
+    dir = userProjectStateFolder(repoRoot, ["pending"]);
+  } catch {
+    return [];
+  }
   const entries = [];
   for (const name of readdirSync(dir)) {
     if (!name.endsWith(".json")) continue;
     const file = join(dir, name);
     try {
-      if (!statSync(file).isFile()) continue;
+      const stat = lstatSync(file);
+      if (!stat.isFile() || stat.nlink > 1) continue;
       const entry = JSON.parse(readFileSync(file, "utf8"));
       if (entry?.request?.body && typeof entry.request.body === "object") entries.push({ file, name, entry });
     } catch {
@@ -105,7 +112,7 @@ function bumpAttempts(file, failureKind) {
     entry.attempts = Number.isFinite(entry.attempts) ? entry.attempts + 1 : 1;
     entry.lastAttemptAt = new Date().toISOString();
     entry.lastFailureKind = failureKind;
-    writeFileSync(file, JSON.stringify(entry, null, 2));
+    writeAtomic(file, JSON.stringify(entry, null, 2), 0o600);
     return entry.attempts;
   } catch {
     return 0;
@@ -114,8 +121,7 @@ function bumpAttempts(file, failureKind) {
 
 function markPendingWrite(repoRoot, file, name, outcome) {
   try {
-    const dir = join(pendingWritesDir(repoRoot), outcome);
-    mkdirSync(dir, { recursive: true });
+    const dir = userProjectStateFolder(repoRoot, ["pending", outcome], true);
     renameSync(file, uniquePath(dir, name));
   } catch {
   }

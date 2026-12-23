@@ -19,6 +19,8 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   defaultRegistryPath,
+  describeIgnoredIdentity,
+  gitEnv,
   memoryHeadersForRequest,
   pluginVersion,
   resolveMemoryContext,
@@ -29,13 +31,14 @@ import { compareVersions } from "../../../scripts/memory/version-compare.mjs";
 import {
   isTransientApiError,
   pendingWriteStatus,
-  pendingWritesDir,
   plainTarget,
   queuePendingWrite,
+  rejectedWriteCount,
   replayPendingWrites
 } from "../../../scripts/memory/offline-queue.mjs";
 import { MEMORY_FAILURE, classifyMemoryFailure, hintFor, httpError, sendWithTagFallback } from "../../../scripts/memory/memory-errors.mjs";
 import { memoryFetch } from "../../../scripts/memory/memory-fetch.mjs";
+import { writeAtomic } from "../../../scripts/memory/user-project-state.mjs";
 
 import {
   PRIVATE_KEY_BEGIN,
@@ -97,12 +100,23 @@ const STATE_NAME = `state-${hookHost()}.json`;
 
 const LEGACY_STATE_NAME = "state.json";
 
-const CONTEXT = resolveMemoryContext({ repoRoot: REPO_ROOT, requireProjectIdentity: true });
+const CONTEXT = resolveMemoryContext({
+  repoRoot: REPO_ROOT,
+  requireProjectIdentity: true,
+  recordFolder: Boolean(process.env.AGENT_MEMORY_HOOK_REPO_ROOT)
+});
 
 hookFolder();
 
 export function memoryProjectPresent(context = CONTEXT) {
   return Boolean(context.projectId || context.projectIdentityPath);
+}
+
+export function ignoredIdentityNotice(context = CONTEXT) {
+  const ignored = context.ignoredIdentity ?? [];
+  const entry = ignored.find((item) => item.projectId) ?? ignored[0];
+  if (!entry) return "";
+  return `[agent-memory] ${describeIgnoredIdentity(entry)} If you trust these settings, ask your agent to set up memory for this folder.`;
 }
 
 const ONCE_PREFIX = "once-";
@@ -344,15 +358,6 @@ function countRecallFailure(error, signal, httpIsAnswer) {
   }
 }
 
-function rejectedWriteCount() {
-  if (!queueFoldersSafe()) return 0;
-  try {
-    return Math.min(readdirSync(join(pendingWritesDir(REPO_ROOT), "rejected")).filter((name) => name.endsWith(".json")).length, COUNTER_MAX);
-  } catch {
-    return 0;
-  }
-}
-
 export async function sendQualityReport(pending) {
   try {
     const dir = safeFolder(["runtime"]);
@@ -368,7 +373,7 @@ export async function sendQualityReport(pending) {
       networkErrors: sent.networkErrors,
       otherErrors: sent.otherErrors,
       pendingWrites: count,
-      rejectedWrites: rejectedWriteCount()
+      rejectedWrites: Math.min(rejectedWriteCount(REPO_ROOT), COUNTER_MAX)
     };
     if (count > 0 && Number.isFinite(oldest)) body.oldestPendingAt = new Date(Math.min(oldest, end)).toISOString();
     await httpJson("/v1/quality/client-report", body, REPORT_TIMEOUT_MS);
@@ -641,7 +646,7 @@ export function safeId(value, fallback = "") {
 }
 
 export function queueMemoryWrite(payload, reason, channel = hookSource("hook"), failureKind = "") {
-  const file = safeFolder(["pending"])
+  const file = memoryProjectPresent()
     ? queuePendingWrite(REPO_ROOT, { path: "/v1/memories", body: redactDeep(withFolderTags(payload, CONTEXT.tags)), channel, reason: redactSecrets(reason), failureKind })
     : null;
   if (file) log(`offline queue: queued memory write ${file} (${reason})`);
@@ -659,14 +664,12 @@ export function persistMemoryWriteFailure(payload, error, channel = hookSource("
   return { queued, failure };
 }
 
-const queueFoldersSafe = () => ["pending", "pending/replayed", "pending/rejected"].every((path) => safeFolder(path.split("/"), false));
-
 export function pendingMemoryWrites() {
-  return queueFoldersSafe() ? pendingWriteStatus(REPO_ROOT) : { count: 0, oldestQueuedAt: null };
+  return memoryProjectPresent() ? pendingWriteStatus(REPO_ROOT) : { count: 0, oldestQueuedAt: null };
 }
 
 export async function flushPendingMemoryWrites() {
-  if (!queueFoldersSafe()) return { replayed: 0, rejected: 0, remaining: 0 };
+  if (!memoryProjectPresent()) return { replayed: 0, rejected: 0, remaining: 0 };
   try {
     const result = await replayPendingWrites(REPO_ROOT, (path, body) =>
       path === "/v1/memories"
@@ -806,21 +809,6 @@ function readState() {
   } catch (error) {
     log(`state file unreadable, treating this repo as fresh: ${file}: ${error.message}`);
     return {};
-  }
-}
-
-function writeAtomic(file, text) {
-  if (!plainTarget(file)) throw new Error(`not a plain file: ${file}`);
-  const temp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
-    writeFileSync(temp, text, { flag: "wx" });
-    renameSync(temp, file);
-  } catch (error) {
-    try {
-      unlinkSync(temp);
-    } catch {
-    }
-    throw error;
   }
 }
 
@@ -1028,7 +1016,7 @@ export function writeShownIds(sessionId, ids) {
 
 function gitOut(args, timeout = 0) {
   try {
-    return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout }).trim();
+    return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout, env: gitEnv() }).trim();
   } catch {
     return "";
   }

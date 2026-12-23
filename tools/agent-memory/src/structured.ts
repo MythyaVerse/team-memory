@@ -70,6 +70,15 @@ export interface BuiltStructuredQuery {
 
 type Queryable = Pick<Pool, "query">;
 
+export const MAX_QUERY_CHARS = 4_000;
+export const MAX_ENTITY_CHARS = 200;
+
+export function cutText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max);
+  return /\p{Surrogate}$/u.test(head) ? head.slice(0, -1) : head;
+}
+
 const MEMORY_TYPES = new Set<MemoryType>(["episodic", "semantic", "procedural"]);
 const STATUSES = new Set<StructuredStatus>(["active", "superseded", "deleted", "expired", "archived"]);
 
@@ -79,6 +88,11 @@ function tenant(input?: string): string {
 
 function textParam(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function entityParam(value: unknown): string | undefined {
+  const entity = textParam(value);
+  return entity && cutText(entity, MAX_ENTITY_CHARS);
 }
 
 function normalizeLimit(value: unknown): number {
@@ -100,7 +114,7 @@ function normalizeParams(params: Record<string, unknown> | StructuredParams | un
     since: textParam(raw.since),
     from: textParam(raw.from),
     to: textParam(raw.to),
-    entity: textParam(raw.entity),
+    entity: entityParam(raw.entity),
     relType: textParam(raw.relType),
     id: textParam(raw.id),
     limit: raw.limit === undefined ? undefined : normalizeLimit(raw.limit)
@@ -377,7 +391,8 @@ async function logStructuredQuery(pool: Queryable, input: StructuredQueryInput, 
   );
 }
 
-export async function executeStructuredQuery(pool: Queryable, input: StructuredQueryInput): Promise<Record<string, unknown>> {
+export async function executeStructuredQuery(pool: Queryable, request: StructuredQueryInput): Promise<Record<string, unknown>> {
+  const input = { ...request, query: request.query === undefined ? undefined : cutText(request.query, MAX_QUERY_CHARS) };
   const params = normalizeParams(input.params, input);
   if (input.intent === "open_blockers") {
     await logStructuredQuery(pool, input, params, 0);
@@ -429,17 +444,18 @@ function extractEntity(query: string): string | undefined {
   const patterns = [
     /\b(?:about|on|for|of)\s+(.+?)(?:\?|$)/i,
     /\bwho\s+owns\s+(.+?)(?:\?|$)/i,
-    /\btimeline\s+(?:for|of)?\s*(.+?)(?:\s+from\s+\d{4}-\d{2}-\d{2}|\?|$)/i
+    /\btimeline\s+(?:(?:for|of)\s*)?(.+?)(?:\s+from\s+\d{4}-\d{2}-\d{2}|\?|$)/i
   ];
+  const text = query.replace(/\s{16,}/g, (run) => (/[\n\r\p{Zl}\p{Zp}]/u.test(run) ? "\n" : " "));
   for (const pattern of patterns) {
-    const match = query.match(pattern)?.[1]?.trim();
-    if (match) return match;
+    const match = text.match(pattern)?.[1]?.trim();
+    if (match) return cutText(match, MAX_ENTITY_CHARS);
   }
   return undefined;
 }
 
 export function routeMemoryQuery(input: StructuredRouteInput): StructuredRoute {
-  const query = input.query?.trim() ?? "";
+  const query = cutText(input.query?.trim() ?? "", MAX_QUERY_CHARS);
   const lower = query.toLowerCase();
   const params = normalizeParams(input.params, input);
   params.type ??= detectType(query) ?? input.memoryTypes?.[0];

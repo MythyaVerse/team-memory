@@ -8,6 +8,7 @@ import {
   flushPendingMemoryWrites,
   gitFingerprint,
   hintFor,
+  ignoredIdentityNotice,
   isNoiseMemory,
   log,
   memoryChannelStatus,
@@ -35,7 +36,7 @@ function emit(additionalContext) {
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: "SessionStart",
-      additionalContext: additionalContext || ""
+      additionalContext: [additionalContext, ignoredIdentityNotice()].filter(Boolean).join("\n\n")
     }
   }));
 }
@@ -47,8 +48,8 @@ function joinContext(...parts) {
 function degradationNotice(status, pending) {
   if (!status.ok) {
     const queued = pending.count
-      ? `; ${pending.count} memory write(s) queued in .agent-memory/pending/ awaiting replay`
-      : "; new memory writes are queued in .agent-memory/pending/ and replay once this is fixed";
+      ? `; ${pending.count} memory write(s) queued in your agent-memory home awaiting replay`
+      : "; new memory writes are queued in your agent-memory home and replay once this is fixed";
     const fix = status.hint ? ` Fix: ${status.hint}.` : "";
     if (status.kind === MEMORY_FAILURE.MACHINE_NOT_APPROVED) return `[agent-memory] ${status.hint}`;
     if (status.kind === MEMORY_FAILURE.CONFIG_INVALID) {
@@ -64,7 +65,7 @@ function degradationNotice(status, pending) {
     return `[agent-memory] memory channel unusable (${status.kind}: ${status.message})${queued}.${fix}`;
   }
   if (pending.count > 0) {
-    return `[agent-memory] ${pending.count} memory write(s) still queued in .agent-memory/pending/ (oldest ${pending.oldestQueuedAt}); they will replay on the next successful write.`;
+    return `[agent-memory] ${pending.count} memory write(s) still queued in your agent-memory home (oldest ${pending.oldestQueuedAt}); they will replay on the next successful write.`;
   }
   return "";
 }
