@@ -440,7 +440,8 @@ async function fetchClients(repoRoot, identityFiles) {
 }
 
 function assertedId(config) {
-  return config?.projectId || config?.project_id || "";
+  const id = config?.projectId || config?.project_id;
+  return typeof id === "string" ? id : "";
 }
 
 function planIdentity(repoRoot, identity, args, { configs, files }, actions) {
@@ -451,7 +452,8 @@ function planIdentity(repoRoot, identity, args, { configs, files }, actions) {
   if (!asked) return;
 
   const existing = configs.get(file) ?? {};
-  const assertsProjectId = args.project || args.upgradeId || args.writeIdentity || args.workspace || assertedId(existing);
+  const assertsProjectId = args.project || args.upgradeId || args.writeIdentity || args.workspace
+    || assertedId(existing) || identity.fromSecondary;
   const changesTags = (args.tags && args.tags.length > 0) || (args.removeTags && args.removeTags.length > 0);
   const tagsAfter = changesTags
     ? normalizeTags([...(existing.tags ?? []), ...(args.tags ?? [])]).filter((tag) => !(args.removeTags ?? []).includes(tag))
@@ -472,6 +474,8 @@ function planIdentity(repoRoot, identity, args, { configs, files }, actions) {
     ...(args.project ? { projectIdPinned: true } : {}),
     repoBinding: currentRepoBinding(repoRoot)
   };
+  delete next.tenant_id;
+  if (!args.tenant) delete next.tenantId;
   if (tagsAfter && tagsAfter.length === 0) delete next.tags;
   files.set(file, next);
   if (JSON.stringify(existing) === JSON.stringify(next)) return;
@@ -534,7 +538,12 @@ async function main() {
     }
   }
   const committed = files.values().next().value;
-  const committedId = assertedId(committed);
+  const secondaryId = files.has(IDENTITY_FILES[0])
+    ? ""
+    : IDENTITY_FILES.slice(1)
+        .map((file) => assertedId(files.get(file)))
+        .find((id) => id && id.toLowerCase() !== derived?.projectId?.toLowerCase() && committedIdTrusted(repoRoot, id));
+  const committedId = assertedId(files.get(IDENTITY_FILES[0])) || secondaryId || "";
   const committedSettings = identitySettings(committed ?? {});
   const refreshContext = args.refresh
     ? resolveMemoryContext({ repoRoot, requireProjectIdentity: true, identityFiles: files })
@@ -581,7 +590,8 @@ async function main() {
       : args.project
       ? normaliseProjectId(args.project)
       : legacyId || committedId || derived?.projectId || own?.projectId || "",
-    clientId: refreshContext ? refreshContext.clientId : args.client || committedSettings.clientId
+    clientId: refreshContext ? refreshContext.clientId : args.client || committedSettings.clientId,
+    fromSecondary: Boolean(secondaryId)
   };
 
   console.log("");
